@@ -8,7 +8,7 @@ docker-postfix
 An authenticated SMTP relay: Postfix with SMTP authentication (Cyrus SASL, sasldb) in a Docker container, based on Debian 13 (trixie), Postfix 3.10.
 
 * Only authenticated clients can relay. Everyone else, including the local and Docker networks, is refused.
-* There is no local delivery. The container only relays.
+* There is no local delivery. The container only relays: directly to the recipients' mail servers, or through another SMTP server (see [Relay host](#relay-host)).
 * Legacy devices are supported: TLS 1.0, 1.1, 1.2 and 1.3 are accepted, with a permissive cipher list.
 
 ## Ports
@@ -77,12 +77,38 @@ docker run -d --name postfix --restart unless-stopped \
 | `auth_rate_limit` | no | Maximum AUTH commands (login attempts, successful or not) per client IP per minute, default `5`. Each port (25, 465, 587) is counted separately. Raise it if many clients share one IP (NAT) or a client sends more than a few messages a minute; lower it, e.g. to `3`, to slow down password guessing further |
 | `tls_min_version` | no | `TLSv1` (default), `TLSv1.1`, `TLSv1.2` or `TLSv1.3`. At `TLSv1.2` or above, the legacy cipher settings are switched off too |
 | `allow_plaintext_auth` | no | `yes` allows AUTH on port 25 without TLS, for devices that cannot do TLS at all. Default `no` |
+| `relayhost` | no | Send all mail through this SMTP server, e.g. `[stalwart]:587`, instead of to the recipients' mail servers. Several, separated by commas, are tried in order. See [Relay host](#relay-host) |
+| `relay_user_file` | no | Path to a file with one `user:password` line, to log in to the relay host |
+| `relay_tls` | no | TLS towards the relay host: `encrypt` (default: TLS required, certificate not checked), `verify` or `secure` (certificate checked), `may` (TLS if offered) or `none` |
 
 User names may contain letters, digits and `. _ + -`.
 
 ### Certificates
 
 Put a certificate (`*.crt`, including any intermediate certificates) and its key (`*.key`) in the directory mounted at `/etc/postfix/certs`. If no certificate is found, a self-signed RSA certificate for `maildomain` is generated when the container starts. Use a real certificate if your clients verify certificates. With a self-signed certificate, a client that does not verify it can be intercepted without noticing (man in the middle).
+
+### Relay host
+
+By default the container delivers mail directly to each recipient's mail server (found through DNS MX records). With `relayhost` set, it hands all mail to another SMTP server instead, for example a local mail server that does the actual delivery. Old devices then only talk to this container with the TLS they support, and the relay host only sees a modern TLS 1.2 or 1.3 connection.
+
+```yaml
+    environment:
+      relayhost: "[stalwart]:587"
+      relay_user_file: /run/secrets/relay_auth   # one line: user:password
+    secrets:
+      - smtp_users
+      - relay_auth
+```
+
+* **Format:** `[host]:port`. Square brackets mean "connect to this host", without an MX lookup; use them for a specific server. `host` can be a hostname, a Docker service name or an IPv4 address; IPv6 is written `[ipv6:2001:db8::1]`. Without a port, 25 is used.
+* **Several relay hosts:** `[mx1.example.com]:587, [mx2.example.com]:587` are tried in that order.
+* **Ports:** 587 and 25 use STARTTLS. Port 465 uses implicit TLS, so it cannot be mixed with other ports in one `relayhost`.
+* **TLS:** TLS 1.2 or newer is required (`relay_tls=encrypt`). The relay host's certificate is not checked, which suits a server on the same host or Docker network. Use `verify` if the relay host has a certificate for the name in `relayhost`.
+* **Login:** with `relay_user_file`, the container logs in to the relay host with SMTP AUTH. The password is never sent without TLS. It is stored in a file readable only by root and the `postfix` group, not in `main.cf`.
+* **Sender addresses:** the relay host sees the device's envelope sender (`MAIL FROM`). The account in `relay_user_file` must be allowed to send as every sender address your users may use (see [Sender addresses](#sender-addresses)). Otherwise the relay host must trust this container's IP address and accept relaying from it without a login.
+* **Rejections:** mail the relay host rejects is bounced to the sender. Mail it does not accept temporarily, or when it cannot be reached, stays in the queue and is retried.
+
+Example for [Stalwart](https://stalw.art) on the same Docker network: create an account for the relay in Stalwart and allow it to send as your devices' sender addresses (or whole domains). Then set `relayhost: "[stalwart]:587"` (the Stalwart service name) and put `relay@example.com:password` into the file given by `relay_user_file`.
 
 ### Client settings
 
@@ -169,7 +195,8 @@ OpenSSL 3 rejects TLS 1.0/1.1 and SHA-1 handshakes by default. With `tls_min_ver
 * at most `max_recipients` recipients per message are accepted;
 * `auth_rate_limit` refuses AUTH commands over the limit;
 * only `master` runs as root, and it holds only `DAC_OVERRIDE`, `SETUID` and `SETGID`;
-* a restart does not duplicate configuration.
+* a restart does not duplicate configuration;
+* with `relayhost`, mail goes through an upstream relay (a second instance of this image) with STARTTLS on 587 and implicit TLS on 465, logs in there, and falls back to the next relay host in the list; invalid relay settings are refused at start-up.
 
 It needs `docker`, `swaks` and `openssl`:
 

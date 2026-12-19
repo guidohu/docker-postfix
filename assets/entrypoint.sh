@@ -23,6 +23,13 @@
 #   tls_min_version       TLSv1 (default), TLSv1.1, TLSv1.2 or TLSv1.3
 #   allow_plaintext_auth  "yes" to allow AUTH on port 25 without TLS.
 #                         Default "no": AUTH is only offered after TLS.
+#   relayhost             deliver all mail through these SMTP servers instead
+#                         of the recipients' MX hosts, e.g. "[stalwart]:587".
+#                         Several, separated by commas, are tried in order.
+#   relay_user_file       path to a file with one "user:password" line, used
+#                         to log in (SMTP AUTH) to the relay host(s)
+#   relay_tls             TLS towards the relay host(s): none, may,
+#                         encrypt (default), verify or secure
 
 set -euo pipefail
 
@@ -81,6 +88,82 @@ smtpd_sender_restrictions = reject_sender_login_mismatch, check_sender_access te
   *) die "restrict_senders must be 'yes' or 'no'" ;;
 esac
 
+############
+# Relay host(s)
+############
+# Each entry is host, host:port, [host] or [host]:port, as in Postfix's
+# relayhost. [host] means "connect to this host", without an MX lookup.
+# IPv6 addresses are written [ipv6:2001:db8::1].
+relayhost="${relayhost:-}"
+relay_tls="${relay_tls:-}"
+relay_user_file="${relay_user_file:-}"
+relay_entries=()
+relay_keys=()
+relay_credentials=""
+if [[ -n "$relayhost" ]]; then
+  read -r -a relay_entries <<< "${relayhost//,/ }"
+  (( ${#relay_entries[@]} > 0 )) || die "relayhost is empty"
+  label='[A-Za-z0-9]([A-Za-z0-9_-]*[A-Za-z0-9])?'
+  rhost="$label(\\.$label)*"
+  relay_re="^(\\[($rhost|ipv6:[0-9A-Fa-f:.]+)\\]|$rhost)(:([0-9]{1,5}|[A-Za-z][A-Za-z0-9-]*))?\$"
+  implicit_tls=0
+  for entry in "${relay_entries[@]}"; do
+    [[ "$entry" =~ $relay_re ]] || die "invalid relayhost entry '$entry' (expected host, host:port, [host] or [host]:port)"
+    if [[ "$entry" == \[* ]]; then
+      host_part="${entry%%]*}]"
+    else
+      host_part="${entry%%:*}"
+    fi
+    port="${entry#"$host_part"}"
+    port="${port#:}"
+    port="${port:-25}"
+    if [[ "$port" =~ ^[0-9]+$ ]] && (( 10#$port < 1 || 10#$port > 65535 )); then
+      die "invalid port in relayhost entry '$entry'"
+    fi
+    case "$port" in 465|smtps|submissions) implicit_tls=$((implicit_tls + 1)) ;; esac
+    # Keys for the SASL password table: Postfix looks up the remote host name
+    # and then the destination exactly as written in relayhost.
+    bare_host="${host_part#\[}"
+    relay_keys+=("${bare_host%]}" "$entry")
+  done
+  relayhost=$(printf '%s, ' "${relay_entries[@]}")
+  relayhost="${relayhost%, }"
+
+  # Port 465 uses implicit TLS ("wrapper mode"), which Postfix can only switch
+  # on for all relay hosts together.
+  if (( implicit_tls == 0 )); then
+    relay_wrappermode=no
+  elif (( implicit_tls == ${#relay_entries[@]} )); then
+    relay_wrappermode=yes
+  else
+    die "relayhost mixes port 465 (implicit TLS) with other ports; use 587 (STARTTLS) for all of them"
+  fi
+
+  relay_tls="${relay_tls:-encrypt}"
+  case "$relay_tls" in
+    none|may|encrypt|verify|secure) ;;
+    *) die "relay_tls must be one of none, may, encrypt, verify, secure" ;;
+  esac
+  if [[ "$relay_wrappermode" == yes && ( "$relay_tls" == none || "$relay_tls" == may ) ]]; then
+    die "relayhost port 465 needs relay_tls=encrypt, verify or secure"
+  fi
+
+  if [[ -n "$relay_user_file" ]]; then
+    [[ -r "$relay_user_file" ]] || die "relay_user_file '$relay_user_file' is not readable"
+    [[ "$relay_tls" != none ]] || die "relay_tls=none would send the relay password unencrypted"
+    relay_credentials=$(tr -d '\r' < "$relay_user_file" | grep -v -e '^[[:space:]]*#' -e '^[[:space:]]*$' | head -n1 || true)
+    [[ "$relay_credentials" == ?*:?* ]] || die "relay_user_file must contain one line user:password"
+    [[ "$relay_credentials" =~ ^[^[:space:]].*[^[:space:]]$ ]] \
+      || die "the relay user name and password must not start or end with whitespace"
+  fi
+  if [[ "$relay_tls" == may ]]; then
+    log "WARNING: relay_tls=may - mail to the relay host may be sent unencrypted"
+  fi
+elif [[ -n "$relay_user_file" || -n "$relay_tls" ]]; then
+  die "relay_user_file and relay_tls need relayhost"
+fi
+unset relay_user_file
+
 sender_entries=()
 if [[ -n "${smtp_sender_file:-}" ]]; then
   [[ -r "$smtp_sender_file" ]] || die "smtp_sender_file '$smtp_sender_file' is not readable"
@@ -124,6 +207,34 @@ tls_low_cipherlist = ALL:!aNULL:!eNULL:@SECLEVEL=0"
 else
   tls_cipher_settings="smtpd_tls_ciphers = medium
 smtpd_tls_mandatory_ciphers = medium"
+fi
+
+relay_passwd=/etc/postfix/relay/passwd
+if [[ -n "$relayhost" ]]; then
+  outbound_settings="# Outbound: all mail goes to the relay host(s), tried in order (see relayhost).
+relayhost = $relayhost
+# Also resolve names from /etc/hosts (e.g. Docker extra_hosts).
+smtp_host_lookup = dns, native
+smtp_tls_security_level = $relay_tls
+smtp_tls_wrappermode = $relay_wrappermode
+smtp_tls_protocols = >=TLSv1.2
+smtp_tls_mandatory_protocols = >=TLSv1.2
+smtp_tls_CApath = /etc/ssl/certs
+smtp_tls_loglevel = 1"
+  if [[ -n "$relay_credentials" ]]; then
+    outbound_settings+="
+
+# Log in to the relay host(s). PLAIN and LOGIN only over TLS.
+smtp_sasl_auth_enable = yes
+smtp_sasl_password_maps = texthash:$relay_passwd
+smtp_sasl_security_options = noanonymous, noplaintext
+smtp_sasl_tls_security_options = noanonymous"
+  fi
+else
+  outbound_settings="# Outbound TLS (towards destination MX hosts): opportunistic.
+smtp_tls_security_level = may
+smtp_tls_CApath = /etc/ssl/certs
+smtp_tls_loglevel = 1"
 fi
 
 ############
@@ -202,10 +313,7 @@ $tls_cipher_settings
 smtpd_tls_loglevel = 1
 smtpd_tls_received_header = yes
 
-# Outbound TLS (towards destination MX hosts): opportunistic.
-smtp_tls_security_level = may
-smtp_tls_CApath = /etc/ssl/certs
-smtp_tls_loglevel = 1
+$outbound_settings
 EOF
 
 ############
@@ -327,6 +435,28 @@ if [[ "$restrict_senders" == yes ]]; then
   done
   printf '<>\tREJECT null sender is not allowed\n' > /etc/postfix/sender_access
 fi
+
+############
+# Relay host login
+############
+# The password table lives in a directory that the image creates as
+# root:postfix with the setgid bit (like the sasldb), so the file is readable
+# by the postfix group without chown.
+rm -f "$relay_passwd"
+if [[ -n "$relay_credentials" ]]; then
+  [[ "$(stat -c '%G %A' "${relay_passwd%/*}" 2>/dev/null)" == "postfix drwxr-s---" ]] \
+    || die "${relay_passwd%/*} must exist as root:postfix with mode 2750 (created in the Dockerfile)"
+  (
+    umask 027
+    for k in "${relay_keys[@]}"; do printf '%s\n' "${k,,}"; done | sort -u \
+      | while IFS= read -r k; do printf '%s\t%s\n' "$k" "$relay_credentials"; done > "$relay_passwd"
+  )
+  [[ "$(stat -c %G "$relay_passwd")" == postfix ]] || die "$relay_passwd is not group-owned by postfix"
+fi
+if [[ -n "$relayhost" ]]; then
+  log "relaying all mail via $relayhost (TLS: $relay_tls${relay_credentials:+, login as ${relay_credentials%%:*}})"
+fi
+unset relay_credentials
 
 ############
 # Run

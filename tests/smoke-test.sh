@@ -8,6 +8,8 @@ set -euo pipefail
 
 image="${1:-docker-postfix:test}"
 name="postfix-smoke-$$"
+upstream="postfix-smoke-upstream-$$"   # relay host for the relayhost tests
+network="postfix-smoke-$$"
 domain="mail.example.test"
 workdir=$(mktemp -d)
 failures=0
@@ -30,8 +32,15 @@ cleanup() {
     echo "$logs"
     annotate "Smoke test failures" "${report:-smoke test exited with code $rc}"
     annotate "Container logs (last 25 lines)" "${logs:-no logs}"
+    if docker inspect "$upstream" >/dev/null 2>&1; then
+      logs=$(docker logs "$upstream" 2>&1 | tail -n 25 || true)
+      echo "----- upstream relay logs -----"
+      echo "$logs"
+      annotate "Upstream relay logs (last 25 lines)" "${logs:-no logs}"
+    fi
   fi
-  docker rm -f "$name" >/dev/null 2>&1 || true
+  docker rm -f "$name" "$upstream" >/dev/null 2>&1 || true
+  docker network rm "$network" >/dev/null 2>&1 || true
   rm -rf "$workdir"
 }
 trap cleanup EXIT
@@ -243,6 +252,113 @@ if docker logs "$name" 2>&1 | grep -qi 'rate limit exceeded'; then
 else
   fail "auth rate limit not logged" "$(docker logs "$name" 2>&1 | tail -n 10)"
 fi
+docker rm -f "$name" >/dev/null
+
+# --- relayhost: all mail goes through an upstream relay (here: a second
+# instance of this image), with STARTTLS or implicit TLS and SMTP AUTH.
+printf 'relay:relay-secret\n' > "$workdir/upstream_users"
+printf '# login for the upstream relay\nrelay@upstream.test:relay-secret\n' > "$workdir/relay_auth"
+chmod 644 "$workdir/upstream_users" "$workdir/relay_auth"
+relay_args=(-e relay_user_file=/run/secrets/relay_auth -v "$workdir/relay_auth:/run/secrets/relay_auth:ro")
+
+expect_startup_error() {  # description, expected output regex, docker run args...
+  local desc=$1 pattern=$2 out rc=0; shift 2
+  out=$(timeout 60 docker run --name "$name" \
+          -e maildomain="$domain" -e smtp_user_file=/run/secrets/smtp_users \
+          -v "$workdir/users:/run/secrets/smtp_users:ro" "$@" "$image" 2>&1) || rc=$?
+  docker rm -f "$name" >/dev/null 2>&1 || true
+  if (( rc == 0 || rc == 124 )); then
+    fail "$desc (container started)" "$(tail -n 5 <<< "$out")"
+  elif grep -Eq "$pattern" <<< "$out"; then
+    pass "$desc"
+  else
+    fail "$desc (failed for an unexpected reason)" "$(tail -n 5 <<< "$out")"
+  fi
+}
+expect_startup_error "relayhost: invalid entry is refused" 'invalid relayhost entry' \
+  -e relayhost='[upstream]:587, bad!host'
+expect_startup_error "relayhost: port 465 mixed with 587 is refused" 'mixes port 465' \
+  -e relayhost='[a.test]:465, [b.test]:587'
+expect_startup_error "relayhost: password without TLS is refused" 'unencrypted' \
+  -e relayhost='[upstream]:587' -e relay_tls=none "${relay_args[@]}"
+expect_startup_error "relay_tls without relayhost is refused" 'need relayhost' -e relay_tls=encrypt
+
+wait_log() {  # container, regex: wait up to 45s for a matching log line
+  for _ in $(seq 1 45); do
+    docker logs "$1" 2>&1 | grep -Eq "$2" && return 0
+    sleep 1
+  done
+  return 1
+}
+check_log() {  # description, container, regex
+  if wait_log "$2" "$3"; then pass "$1"; else fail "$1" "$(docker logs "$2" 2>&1 | tail -n 10)"; fi
+}
+send_mail() {  # description: a complete message from alice via port 587
+  local out
+  if out=$(swaks --server 127.0.0.1:2587 --tls --auth LOGIN --auth-user "alice@$domain" \
+             --auth-password alice-secret --from "alice@$domain" --to rcpt@example.com \
+             --header "Subject: $1" 2>&1); then
+    pass "$1: message accepted"
+  else
+    fail "$1: message not accepted" "$(tail -n 15 <<< "$out")"
+  fi
+}
+
+docker network create "$network" >/dev/null
+docker run -d --name "$upstream" --network "$network" --network-alias upstream \
+  -e maildomain=upstream.test -e smtp_user_file=/run/secrets/smtp_users \
+  -e restrict_senders=no -e auth_rate_limit=50 \
+  -v "$workdir/upstream_users:/run/secrets/smtp_users:ro" \
+  --cap-drop ALL --cap-add DAC_OVERRIDE --cap-add SETUID --cap-add SETGID \
+  --security-opt no-new-privileges:true "$image" >/dev/null
+upstream_ready=no
+for _ in $(seq 1 60); do
+  # shellcheck disable=SC2016  # $l must expand in the inner shell
+  if banner=$(docker exec "$upstream" timeout 3 bash -c \
+        'exec 3<>/dev/tcp/127.0.0.1/587; read -r -t 2 l <&3; echo "$l"' 2>/dev/null) \
+     && [[ "$banner" == 220* ]]; then
+    upstream_ready=yes; break
+  fi
+  sleep 1
+done
+[[ "$upstream_ready" == yes ]] || { fail "upstream relay did not become ready within 60s"; exit 1; }
+
+# A list of relay hosts: the first refuses connections, so the mail must go
+# to the second one (STARTTLS on 587, with login).
+start_container --network "$network" -e relayhost='[127.0.0.1]:2,[upstream]:587' "${relay_args[@]}"
+wait_ready
+v=$(docker exec "$name" postconf -h relayhost smtp_tls_security_level smtp_tls_wrappermode | tr '\n' ' ')
+if [[ "$v" == "[127.0.0.1]:2, [upstream]:587 encrypt no " ]]; then
+  pass "relayhost=[127.0.0.1]:2, [upstream]:587 with relay_tls=encrypt (default)"
+else
+  fail "unexpected relay settings: $v"
+fi
+v=$(docker exec "$name" stat -c '%U:%G %a' /etc/postfix/relay/passwd)
+if [[ "$v" == "root:postfix 640" ]]; then pass "relay password table is root:postfix 640"; else fail "relay password table: $v"; fi
+if docker exec "$name" grep -rq relay-secret /etc/postfix/main.cf /etc/postfix/master.cf; then
+  fail "relay password appears in main.cf or master.cf"
+else
+  pass "relay password is not in main.cf or master.cf"
+fi
+send_mail "relay via 587"
+check_log "relay via 587: delivered to the second relay host" "$name" \
+  'relay=upstream\[[^]]*\]:587,.*status=sent'
+check_log "relay via 587: TLS 1.2+ towards the relay host" "$name" \
+  'TLS connection established to upstream\[[^]]*\]:587: TLSv1\.[23]'
+check_log "relay via 587: upstream received it with login relay@upstream.test" "$upstream" \
+  'postfix/submission/smtpd.*sasl_username=relay@upstream\.test'
+docker rm -f "$name" >/dev/null
+
+# Implicit TLS on port 465.
+start_container --network "$network" -e relayhost='[upstream]:465' "${relay_args[@]}"
+wait_ready
+v=$(docker exec "$name" postconf -h smtp_tls_wrappermode)
+if [[ "$v" == yes ]]; then pass "relayhost port 465: smtp_tls_wrappermode=yes"; else fail "smtp_tls_wrappermode=$v"; fi
+send_mail "relay via 465"
+check_log "relay via 465: delivered to the relay host" "$name" \
+  'relay=upstream\[[^]]*\]:465,.*status=sent'
+check_log "relay via 465: upstream received it with login relay@upstream.test" "$upstream" \
+  'postfix/smtps/smtpd.*sasl_username=relay@upstream\.test'
 
 echo
 if (( failures > 0 )); then

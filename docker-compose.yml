@@ -21,8 +21,14 @@ services:
       # restrict_senders: "no"        # allow any sender address (not recommended)
       # tls_min_version: TLSv1.2      # raise once no legacy device needs TLS 1.0/1.1
       # allow_plaintext_auth: "yes"   # only if a device cannot do TLS at all
+      # Deliver all mail through another SMTP server instead of the
+      # recipients' MX hosts, logging in with relay_auth (one "user:password"):
+      # relayhost: "[stalwart]:587"
+      # relay_user_file: /run/secrets/relay_auth
+      # relay_tls: verify             # check its certificate (default: encrypt)
     secrets:
       - smtp_users
+      # - relay_auth
     volumes:
       - ./assets/certs:/etc/postfix/certs:ro
       - postfix-queue:/var/spool/postfix   # keep queued mail across re-creates
@@ -51,6 +57,8 @@ services:
 secrets:
   smtp_users:
     file: ./smtp_users.txt   # one "user:password" per line; keep out of git
+  # relay_auth:
+  #   file: ./relay_auth.txt   # one "user:password" line for the relay host
 
 volumes:
   postfix-queue:
