@@ -11,6 +11,9 @@
 #                         (preferred, e.g. a Docker secret in /run/secrets/...)
 #   smtp_user             user1:pwd1[,user2:pwd2,...] - used if smtp_user_file
 #                         is not set. Visible in "docker inspect"; avoid.
+#   smtp_realms           extra SASL realms, comma-separated, e.g. example.com:
+#                         every user can also log in as user@example.com, with
+#                         the same password (it is the same user)
 #   restrict_senders      "yes" (default): a logged-in user may only use the
 #                         envelope sender addresses it owns. "no": any sender.
 #   smtp_senders          extra sender permissions, comma-separated
@@ -63,6 +66,21 @@ max_recipients="${max_recipients:-2}"
 
 auth_rate_limit="${auth_rate_limit:-5}"
 [[ "$auth_rate_limit" =~ ^[1-9][0-9]{0,3}$ ]] || die "auth_rate_limit must be a number between 1 and 9999"
+
+# SASL realms: maildomain, plus smtp_realms. A user exists in each of them,
+# so "alice", "alice@maildomain" and "alice@<realm>" are all the same login.
+extra_realms=()
+declare -A is_realm=(["${maildomain,,}"]=1)
+_r=${smtp_realms:-}
+read -r -a _realms <<< "${_r//,/ }"
+for _r in "${_realms[@]}"; do
+  [[ "$_r" =~ $hostname_re ]] || die "smtp_realms: '$_r' is not a valid domain"
+  _r=${_r,,}
+  [[ -n "${is_realm[$_r]:-}" ]] && continue
+  is_realm[$_r]=1
+  extra_realms+=("$_r")
+done
+unset _realms _r smtp_realms
 
 users=()
 if [[ -n "${smtp_user_file:-}" ]]; then
@@ -381,11 +399,16 @@ for entry in "${users[@]}"; do
   [[ "$_user" =~ $user_re ]] || die "invalid smtp user name '$_user' (allowed: letters, digits, . _ + -)"
   [[ -n "$_pwd" ]] || die "empty password for smtp user '$_user'"
   printf '%s\n' "$_pwd" | saslpasswd2 -f "$sasldb" -p -c -u "$maildomain" "$_user"
+  _also=""
+  for _r in "${extra_realms[@]}"; do
+    printf '%s\n' "$_pwd" | saslpasswd2 -f "$sasldb" -p -c -u "$_r" "$_user"
+    _also+=" ${_user}@${_r}"
+  done
   configured_users+=("$_user")
   is_user[$_user]=1
-  log "SASL user ${_user}@${maildomain} configured"
+  log "SASL user ${_user}@${maildomain} configured${_also:+, also as$_also}"
 done
-unset entry _pwd users
+unset entry _pwd _also _r users
 [[ -f "$sasldb" ]] || die "no SASL users were created"
 # smtpd runs as "postfix" and only needs to read the database.
 chmod 640 "$sasldb"
@@ -412,15 +435,17 @@ if [[ "$restrict_senders" == yes ]]; then
     [[ "$entry" == *:* ]] || die "sender entry '$entry' must look like address:user or @domain:user"
     pattern=${entry%%:*}
     login=${entry#*:}
-    # Accept "user" as well as "user@maildomain".
-    if [[ "${login,,}" == *"@${maildomain,,}" ]]; then login=${login%@*}; fi
+    # Accept "user" as well as "user@maildomain" and "user@<smtp_realms>".
+    _r=${login##*@}
+    if [[ "$login" == *@* && -n "$_r" && -n "${is_realm[${_r,,}]:-}" ]]; then login=${login%@*}; fi
     [[ "$pattern" =~ $sender_re ]] || die "invalid sender address or @domain '$pattern'"
     [[ -n "${is_user[$login]:-}" ]] || die "sender '$pattern' is assigned to unknown smtp user '$login'"
     owners["${pattern,,}"]+=" $login"
   done
 
   # Clients usually log in as user@maildomain; Cyrus also accepts plain "user"
-  # (maildomain is the default realm), so both forms are listed as owners.
+  # (maildomain is the default realm), so both forms are listed as owners, and
+  # user@<realm> for each of smtp_realms.
   : > /etc/postfix/sender_login
   mapfile -t patterns < <(printf '%s\n' "${!owners[@]}" | sort)
   for pattern in "${patterns[@]}"; do
@@ -429,6 +454,7 @@ if [[ "$restrict_senders" == yes ]]; then
     logins=""
     for u in "${plist[@]}"; do
       logins+="${logins:+, }$u@$maildomain, $u"
+      for _r in "${extra_realms[@]}"; do logins+=", $u@$_r"; done
     done
     printf '%s\t%s\n' "$pattern" "$logins" >> /etc/postfix/sender_login
     log "sender $pattern allowed for: ${plist[*]}"

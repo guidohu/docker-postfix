@@ -70,6 +70,7 @@ docker run -d --name postfix --restart unless-stopped \
 | `maildomain` | yes | Hostname of the relay and SASL realm, e.g. `mail.example.com` |
 | `smtp_user_file` | one of these two | Path to a file with one `user:password` per line. Blank lines and `#` comments are ignored |
 | `smtp_user` | one of these two | `user1:pwd1,user2:pwd2`. Passwords may not contain `,`. Visible in `docker inspect`, so prefer `smtp_user_file` |
+| `smtp_realms` | no | Extra login domains, comma-separated, e.g. `example.com`. Every user can then also log in as `user@example.com`, with the same password and the same sender permissions. See [Client settings](#client-settings) |
 | `smtp_senders` | no | Extra sender permissions, comma-separated: `address:user` or `@domain:user`. See [Sender addresses](#sender-addresses) |
 | `smtp_sender_file` | no | The same, one `address:user` or `@domain:user` per line |
 | `restrict_senders` | no | `yes` (default) restricts each login to its own sender addresses. `no` allows any sender address |
@@ -113,7 +114,7 @@ Example for [Stalwart](https://stalw.art) on the same Docker network: create an 
 ### Client settings
 
 * Server: `maildomain`, port 465 (SSL/TLS) or 587 (STARTTLS)
-* Username: `user@mail.example.com`, i.e. the user name followed by `@` and the `maildomain`
+* Username: `user@mail.example.com`, i.e. the user name followed by `@` and the `maildomain`. Plain `user` works too, and so does `user@<realm>` for each realm in `smtp_realms`. For example, with `smtp_realms=example.com` a device can log in as `printer@example.com`. Other domains are refused, even with the right password
 * Password: as set for that user
 * Supported mechanisms: PLAIN, LOGIN, CRAM-MD5
 
@@ -125,7 +126,7 @@ A logged-in user may only send with envelope sender addresses (`MAIL FROM`) it o
 * Grant more with `smtp_senders` or `smtp_sender_file`:
   * `scanner@example.com:printer` lets user `printer` send as that exact address.
   * `@example.com:alice` lets `alice` send as any address in `example.com`.
-  * The user can be written as `alice` or `alice@mail.example.com`. One address may be granted to several users.
+  * The user can be written as `alice`, `alice@mail.example.com` or `alice@<realm>` (`smtp_realms`). One address may be granted to several users.
 * The null sender `<>` (normally used only for bounces) is rejected.
 * Each permission is logged when the container starts.
 

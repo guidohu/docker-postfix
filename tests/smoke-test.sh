@@ -67,7 +67,8 @@ start_container() {  # [extra docker run args]
     -p 127.0.0.1:2525:25 -p 127.0.0.1:2465:465 -p 127.0.0.1:2587:587 \
     -e maildomain="$domain" \
     -e smtp_user_file=/run/secrets/smtp_users \
-    -e smtp_senders="@example.org:alice,printer@other.test:bob@$domain" \
+    -e smtp_senders="@example.org:alice,printer@other.test:bob@$domain,fax@other.test:bob@example.org" \
+    -e smtp_realms="example.org, Example.org" \
     -v "$workdir/users:/run/secrets/smtp_users:ro" \
     --cap-drop ALL \
     --cap-add DAC_OVERRIDE --cap-add SETUID --cap-add SETGID \
@@ -145,6 +146,21 @@ run_tests() {
     --server 127.0.0.1:2465 --tls-on-connect "${auth_alice[@]}"
   from="<>" expect_fail "null sender is refused" 'Sender address rejected|null sender' \
     --server 127.0.0.1:2587 --tls "${auth_alice[@]}"
+
+  # --- extra realm (smtp_realms=example.org): the same users, the same senders
+  local auth_alice_realm=(--auth LOGIN --auth-user "alice@example.org" --auth-password alice-secret)
+  expect_ok "login as alice@example.org (smtp_realms) relays" \
+    --server 127.0.0.1:2587 --tls "${auth_alice_realm[@]}"
+  from="anything@example.org" expect_ok "alice@example.org keeps alice's domain permission" \
+    --server 127.0.0.1:2465 --tls-on-connect --auth PLAIN --auth-user "alice@example.org" --auth-password alice-secret
+  from="fax@other.test" expect_ok "bob@example.org: CRAM-MD5, sender granted to bob@example.org" \
+    --server 127.0.0.1:2587 --tls --auth CRAM-MD5 --auth-user "bob@example.org" --auth-password 'b:o,b'
+  from="fax@other.test" expect_ok "bob@$domain may use a sender granted to bob@example.org" \
+    --server 127.0.0.1:2587 --tls "${auth_bob[@]}"
+  from="printer@other.test" expect_fail "alice@example.org may not send as bob's address" 'not owned by user' \
+    --server 127.0.0.1:2587 --tls "${auth_alice_realm[@]}"
+  expect_fail "login in a realm not in smtp_realms is refused" '535' --server 127.0.0.1:2587 --tls \
+    --auth LOGIN --auth-user "alice@other.test" --auth-password alice-secret
 
   # --- everything else is refused
   from="nobody@nowhere.test" expect_fail "25 unauthenticated relay is refused" 'Relay access denied' \
@@ -282,6 +298,7 @@ expect_startup_error "relayhost: port 465 mixed with 587 is refused" 'mixes port
 expect_startup_error "relayhost: password without TLS is refused" 'unencrypted' \
   -e relayhost='[upstream]:587' -e relay_tls=none "${relay_args[@]}"
 expect_startup_error "relay_tls without relayhost is refused" 'need relayhost' -e relay_tls=encrypt
+expect_startup_error "smtp_realms: invalid domain is refused" 'smtp_realms' -e smtp_realms='example.org,not a domain'
 
 wait_log() {  # container, regex: wait up to 45s for a matching log line
   for _ in $(seq 1 45); do
