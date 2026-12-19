@@ -18,6 +18,8 @@
 #   smtp_sender_file      same, one "address:user" / "@domain:user" per line
 #                         (every user always owns user@maildomain)
 #   max_recipients        maximum recipients per message (default 2)
+#   auth_rate_limit       maximum AUTH commands (login attempts) per client
+#                         IP and port per minute (default 20)
 #   tls_min_version       TLSv1 (default), TLSv1.1, TLSv1.2 or TLSv1.3
 #   allow_plaintext_auth  "yes" to allow AUTH on port 25 without TLS.
 #                         Default "no": AUTH is only offered after TLS.
@@ -51,6 +53,9 @@ esac
 
 max_recipients="${max_recipients:-2}"
 [[ "$max_recipients" =~ ^[1-9][0-9]{0,3}$ ]] || die "max_recipients must be a number between 1 and 9999"
+
+auth_rate_limit="${auth_rate_limit:-20}"
+[[ "$auth_rate_limit" =~ ^[1-9][0-9]{0,3}$ ]] || die "auth_rate_limit must be a number between 1 and 9999"
 
 users=()
 if [[ -n "${smtp_user_file:-}" ]]; then
@@ -161,9 +166,11 @@ $sender_settings
 smtpd_forbid_bare_newline = normalize
 smtpd_forbid_bare_newline_exclusions = \$mynetworks
 
-# Brute-force / abuse limits (per client IP, per minute).
+# Brute-force / abuse limits (per client IP, per minute). The AUTH limit
+# (see auth_rate_limit) counts every AUTH command, successful or not, and
+# answers the ones over it with a 4xx error.
 anvil_rate_time_unit = 60s
-smtpd_client_auth_rate_limit = 20
+smtpd_client_auth_rate_limit = $auth_rate_limit
 smtpd_client_connection_rate_limit = 60
 smtpd_client_connection_count_limit = 20
 smtpd_soft_error_limit = 3
@@ -325,5 +332,5 @@ fi
 # Run
 ############
 postfix check
-log "starting postfix (minimum TLS version $tls_min_version, max $max_recipients recipients per message)"
+log "starting postfix (minimum TLS version $tls_min_version, max $max_recipients recipients per message, max $auth_rate_limit AUTH per minute)"
 exec postfix start-fg

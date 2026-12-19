@@ -53,16 +53,19 @@ bob:b:o,b
 EOF
 chmod 644 "$workdir/users"
 
-docker run -d --name "$name" \
-  -p 127.0.0.1:2525:25 -p 127.0.0.1:2465:465 -p 127.0.0.1:2587:587 \
-  -e maildomain="$domain" \
-  -e smtp_user_file=/run/secrets/smtp_users \
-  -e smtp_senders="@example.org:alice,printer@other.test:bob@$domain" \
-  -v "$workdir/users:/run/secrets/smtp_users:ro" \
-  --cap-drop ALL \
-  --cap-add DAC_OVERRIDE --cap-add SETUID --cap-add SETGID \
-  --security-opt no-new-privileges:true \
-  "$image" >/dev/null
+start_container() {  # [extra docker run args]
+  docker run -d --name "$name" \
+    -p 127.0.0.1:2525:25 -p 127.0.0.1:2465:465 -p 127.0.0.1:2587:587 \
+    -e maildomain="$domain" \
+    -e smtp_user_file=/run/secrets/smtp_users \
+    -e smtp_senders="@example.org:alice,printer@other.test:bob@$domain" \
+    -v "$workdir/users:/run/secrets/smtp_users:ro" \
+    --cap-drop ALL \
+    --cap-add DAC_OVERRIDE --cap-add SETUID --cap-add SETGID \
+    --security-opt no-new-privileges:true \
+    "$@" "$image" >/dev/null
+}
+start_container
 
 wait_ready() {
   for _ in $(seq 1 60); do
@@ -201,6 +204,8 @@ fi
 # --- recipient limit is applied from max_recipients (default 2)
 limit=$(docker exec "$name" postconf -h smtpd_recipient_limit)
 if [[ "$limit" == 2 ]]; then pass "smtpd_recipient_limit=2"; else fail "smtpd_recipient_limit=$limit"; fi
+limit=$(docker exec "$name" postconf -h smtpd_client_auth_rate_limit)
+if [[ "$limit" == 20 ]]; then pass "smtpd_client_auth_rate_limit=20 (default)"; else fail "smtpd_client_auth_rate_limit=$limit"; fi
 docker top "$name" -eo pid,uid,user,comm
 
 # --- configuration survives a restart (entrypoint is idempotent)
@@ -212,6 +217,26 @@ if [[ "$(docker exec "$name" grep -c '^mech_list' /etc/postfix/sasl/smtpd.conf)"
   pass "after restart: no duplicated config"
 else
   fail "after restart: config duplicated"
+fi
+
+# --- auth_rate_limit: AUTH commands over the limit are refused (per client
+# IP, per port, per minute). A fresh container starts with empty counters.
+docker rm -f "$name" >/dev/null
+start_container -e auth_rate_limit=2
+wait_ready
+limit=$(docker exec "$name" postconf -h smtpd_client_auth_rate_limit)
+if [[ "$limit" == 2 ]]; then pass "smtpd_client_auth_rate_limit=2"; else fail "smtpd_client_auth_rate_limit=$limit"; fi
+expect_fail "auth_rate_limit=2: 1st AUTH (wrong password) refused" '535' \
+  --server 127.0.0.1:2587 --tls --auth LOGIN --auth-user "alice@$domain" --auth-password wrong
+expect_ok "auth_rate_limit=2: 2nd AUTH accepted" --server 127.0.0.1:2587 --tls \
+  --auth LOGIN --auth-user "alice@$domain" --auth-password alice-secret
+expect_fail "auth_rate_limit=2: 3rd AUTH refused, even with the right password" \
+  '4[0-9][0-9][ -]4\.7\.[0-9]' --server 127.0.0.1:2587 --tls \
+  --auth LOGIN --auth-user "alice@$domain" --auth-password alice-secret
+if docker logs "$name" 2>&1 | grep -qi 'rate limit exceeded'; then
+  pass "auth rate limit is logged"
+else
+  fail "auth rate limit not logged" "$(docker logs "$name" 2>&1 | tail -n 10)"
 fi
 
 echo
