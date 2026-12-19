@@ -74,7 +74,7 @@ docker run -d --name postfix --restart unless-stopped \
 | `smtp_sender_file` | no | The same, one `address:user` or `@domain:user` per line |
 | `restrict_senders` | no | `yes` (default) restricts each login to its own sender addresses. `no` allows any sender address |
 | `max_recipients` | no | Maximum recipients per message, default `2`. Additional recipients are refused with `452 4.5.3 Error: too many recipients` |
-| `auth_rate_limit` | no | Maximum AUTH commands (login attempts, successful or not) per client IP per minute, default `20`. Each port (25, 465, 587) is counted separately. Lower it to slow down password guessing, e.g. `3` for a single device that sends a few messages a minute at most |
+| `auth_rate_limit` | no | Maximum AUTH commands (login attempts, successful or not) per client IP per minute, default `5`. Each port (25, 465, 587) is counted separately. Raise it if many clients share one IP (NAT) or a client sends more than a few messages a minute; lower it, e.g. to `3`, to slow down password guessing further |
 | `tls_min_version` | no | `TLSv1` (default), `TLSv1.1`, `TLSv1.2` or `TLSv1.3`. At `TLSv1.2` or above, the legacy cipher settings are switched off too |
 | `allow_plaintext_auth` | no | `yes` allows AUTH on port 25 without TLS, for devices that cannot do TLS at all. Default `no` |
 
@@ -116,7 +116,7 @@ Limitation: Postfix checks the envelope sender, not the `From:` header shown in 
 * **Relaying:** only authenticated clients may relay, and there are no trusted networks.
 * **Sender addresses:** each login may only use the sender addresses it owns (see above).
 * **Login:** AUTH is only offered over TLS (unless `allow_plaintext_auth=yes`). DIGEST-MD5 and NTLM are not offered.
-* **Brute-force limits:** each client IP gets at most `auth_rate_limit` AUTH attempts (default 20), 60 connections and 20 parallel connections per minute. A session is disconnected after 5 errors, for example 5 failed logins.
+* **Brute-force limits:** each client IP gets at most `auth_rate_limit` AUTH attempts (default 5), 60 connections and 20 parallel connections per minute. A session is disconnected after 5 errors, for example 5 failed logins.
 * **Recipients per message:** at most `max_recipients` (default 2), which limits how much spam one message sent with a stolen password can reach.
 * **SMTP smuggling:** protection is on (`smtpd_forbid_bare_newline = normalize`), and legacy clients that send bare LF line endings still work.
 * **Credentials:** they are read from a secret file and removed from the environment before Postfix starts. The SASL database is readable, but not writable, by the `postfix` user.

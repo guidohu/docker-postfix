@@ -19,7 +19,7 @@
 #                         (every user always owns user@maildomain)
 #   max_recipients        maximum recipients per message (default 2)
 #   auth_rate_limit       maximum AUTH commands (login attempts) per client
-#                         IP and port per minute (default 20)
+#                         IP and port per minute (default 5)
 #   tls_min_version       TLSv1 (default), TLSv1.1, TLSv1.2 or TLSv1.3
 #   allow_plaintext_auth  "yes" to allow AUTH on port 25 without TLS.
 #                         Default "no": AUTH is only offered after TLS.
@@ -54,7 +54,7 @@ esac
 max_recipients="${max_recipients:-2}"
 [[ "$max_recipients" =~ ^[1-9][0-9]{0,3}$ ]] || die "max_recipients must be a number between 1 and 9999"
 
-auth_rate_limit="${auth_rate_limit:-20}"
+auth_rate_limit="${auth_rate_limit:-5}"
 [[ "$auth_rate_limit" =~ ^[1-9][0-9]{0,3}$ ]] || die "auth_rate_limit must be a number between 1 and 9999"
 
 users=()

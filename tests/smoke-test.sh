@@ -65,7 +65,9 @@ start_container() {  # [extra docker run args]
     --security-opt no-new-privileges:true \
     "$@" "$image" >/dev/null
 }
-start_container
+# The main checks log in about a dozen times a minute: raise the AUTH limit
+# (default 5). The default is tested at the end.
+start_container -e auth_rate_limit=50
 
 wait_ready() {
   for _ in $(seq 1 60); do
@@ -205,7 +207,7 @@ fi
 limit=$(docker exec "$name" postconf -h smtpd_recipient_limit)
 if [[ "$limit" == 2 ]]; then pass "smtpd_recipient_limit=2"; else fail "smtpd_recipient_limit=$limit"; fi
 limit=$(docker exec "$name" postconf -h smtpd_client_auth_rate_limit)
-if [[ "$limit" == 20 ]]; then pass "smtpd_client_auth_rate_limit=20 (default)"; else fail "smtpd_client_auth_rate_limit=$limit"; fi
+if [[ "$limit" == 50 ]]; then pass "smtpd_client_auth_rate_limit=50 (from auth_rate_limit)"; else fail "smtpd_client_auth_rate_limit=$limit"; fi
 docker top "$name" -eo pid,uid,user,comm
 
 # --- configuration survives a restart (entrypoint is idempotent)
@@ -219,18 +221,21 @@ else
   fail "after restart: config duplicated"
 fi
 
-# --- auth_rate_limit: AUTH commands over the limit are refused (per client
-# IP, per port, per minute). A fresh container starts with empty counters.
+# --- auth_rate_limit (default 5): AUTH commands over the limit are refused
+# (per client IP, per port, per minute). A fresh container starts with empty
+# counters.
 docker rm -f "$name" >/dev/null
-start_container -e auth_rate_limit=2
+start_container
 wait_ready
 limit=$(docker exec "$name" postconf -h smtpd_client_auth_rate_limit)
-if [[ "$limit" == 2 ]]; then pass "smtpd_client_auth_rate_limit=2"; else fail "smtpd_client_auth_rate_limit=$limit"; fi
-expect_fail "auth_rate_limit=2: 1st AUTH (wrong password) refused" '535' \
+if [[ "$limit" == 5 ]]; then pass "smtpd_client_auth_rate_limit=5 (default)"; else fail "smtpd_client_auth_rate_limit=$limit"; fi
+expect_fail "auth limit: 1st AUTH (wrong password) refused" '535' \
   --server 127.0.0.1:2587 --tls --auth LOGIN --auth-user "alice@$domain" --auth-password wrong
-expect_ok "auth_rate_limit=2: 2nd AUTH accepted" --server 127.0.0.1:2587 --tls \
-  --auth LOGIN --auth-user "alice@$domain" --auth-password alice-secret
-expect_fail "auth_rate_limit=2: 3rd AUTH refused, even with the right password" \
+for n in 2 3 4 5; do
+  expect_ok "auth limit: AUTH $n of 5 accepted" --server 127.0.0.1:2587 --tls \
+    --auth LOGIN --auth-user "alice@$domain" --auth-password alice-secret
+done
+expect_fail "auth limit: 6th AUTH refused, even with the right password" \
   '4[0-9][0-9][ -]4\.7\.[0-9]' --server 127.0.0.1:2587 --tls \
   --auth LOGIN --auth-user "alice@$domain" --auth-password alice-secret
 if docker logs "$name" 2>&1 | grep -qi 'rate limit exceeded'; then

@@ -14,7 +14,7 @@ services:
       maildomain: mail.example.com
       smtp_user_file: /run/secrets/smtp_users
       max_recipients: "2"         # recipients per message
-      # auth_rate_limit: "3"        # login attempts per client IP per minute (default 20)
+      # auth_rate_limit: "3"        # login attempts per client IP per minute (default 5)
       # Each user may send as user@maildomain. Grant more sender addresses
       # ("address:user") or whole domains ("@domain:user"), comma-separated:
       # smtp_senders: "scanner@example.com:printer,@example.com:alice"
