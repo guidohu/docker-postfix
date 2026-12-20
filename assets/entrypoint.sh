@@ -24,6 +24,12 @@
 #   auth_rate_limit       maximum AUTH commands (login attempts) per client
 #                         IP and port per minute (default 5)
 #   tls_min_version       TLSv1 (default), TLSv1.1, TLSv1.2 or TLSv1.3
+#   tls_exclude_ciphers   extra OpenSSL ciphers or cipher types the server
+#                         must not use, e.g. "kDHE" (default: none)
+#   selfsigned_cert_digest  sha256 (default) or sha1: signature of the
+#                         self-signed certificate that is generated when no
+#                         certificate is mounted. sha1 for old devices that
+#                         cannot process SHA-256 certificates.
 #   allow_plaintext_auth  "yes" to allow AUTH on port 25 without TLS.
 #                         Default "no": AUTH is only offered after TLS.
 #   relayhost             deliver all mail through these SMTP servers instead
@@ -56,9 +62,21 @@ esac
 
 tls_min_version="${tls_min_version:-TLSv1}"
 case "$tls_min_version" in
-  TLSv1|TLSv1.1) legacy_tls=yes ;;
-  TLSv1.2|TLSv1.3) legacy_tls=no ;;
+  TLSv1|TLSv1.1|TLSv1.2|TLSv1.3) ;;
   *) die "tls_min_version must be one of TLSv1, TLSv1.1, TLSv1.2, TLSv1.3" ;;
+esac
+
+tls_exclude_ciphers="${tls_exclude_ciphers:-}"
+if [[ -n "$tls_exclude_ciphers" ]]; then
+  [[ "$tls_exclude_ciphers" =~ ^[A-Za-z0-9_.+-]+([ ,]+[A-Za-z0-9_.+-]+)*$ ]] \
+    || die "tls_exclude_ciphers must be cipher names or types separated by commas or spaces, e.g. kDHE"
+fi
+
+selfsigned_cert_digest="${selfsigned_cert_digest:-sha256}"
+case "$selfsigned_cert_digest" in
+  sha256) ;;
+  sha1) log "WARNING: selfsigned_cert_digest=sha1 - only for old devices that cannot process SHA-256 certificates" ;;
+  *) die "selfsigned_cert_digest must be 'sha256' or 'sha1'" ;;
 esac
 
 max_recipients="${max_recipients:-2}"
@@ -203,29 +221,29 @@ if [[ -z "$crt" || -z "$key" ]]; then
   # No certificate mounted: use a self-signed one so TLS (and therefore
   # authentication) is always available. RSA is used on purpose because
   # many legacy clients do not support ECDSA certificates.
+  # The digest is part of the file name, so changing selfsigned_cert_digest
+  # creates a new certificate.
   selfdir=/etc/postfix/selfsigned
-  crt=$selfdir/$maildomain.crt
-  key=$selfdir/$maildomain.key
+  crt=$selfdir/$maildomain-$selfsigned_cert_digest.crt
+  key=$selfdir/$maildomain-$selfsigned_cert_digest.key
   if [[ ! -s "$crt" || ! -s "$key" ]]; then
-    log "WARNING: no certificate found in $certdir, generating a self-signed one for $maildomain"
+    log "WARNING: no certificate found in $certdir, generating a self-signed $selfsigned_cert_digest one for $maildomain"
     mkdir -p "$selfdir"
-    (umask 077 && openssl req -x509 -newkey rsa:2048 -nodes -sha256 -days 3650 \
-      -subj "/CN=$maildomain" -addext "subjectAltName=DNS:$maildomain" \
-      -keyout "$key" -out "$crt" 2>/dev/null)
+    if [[ "$selfsigned_cert_digest" == sha1 ]]; then
+      # Exactly the certificate that was tested with a legacy scanner: no
+      # extensions beyond OpenSSL's defaults.
+      (umask 077 && openssl req -x509 -newkey rsa:2048 -nodes -sha1 -days 3650 \
+        -subj "/CN=$maildomain" -keyout "$key" -out "$crt" 2>/dev/null)
+    else
+      (umask 077 && openssl req -x509 -newkey rsa:2048 -nodes -sha256 -days 3650 \
+        -subj "/CN=$maildomain" -addext "subjectAltName=DNS:$maildomain" \
+        -keyout "$key" -out "$crt" 2>/dev/null)
+    fi
   fi
+elif [[ "$selfsigned_cert_digest" != sha256 ]]; then
+  log "WARNING: selfsigned_cert_digest is ignored because a certificate is mounted in $certdir"
 fi
 log "using TLS certificate $crt"
-
-if [[ "$legacy_tls" == yes ]]; then
-  # OpenSSL 3 refuses TLS < 1.2 and SHA-1 based handshakes unless the
-  # security level is 0. SSLv2/SSLv3 are not compiled into Debian's OpenSSL.
-  tls_cipher_settings="smtpd_tls_ciphers = low
-smtpd_tls_mandatory_ciphers = low
-tls_low_cipherlist = ALL:!aNULL:!eNULL:@SECLEVEL=0"
-else
-  tls_cipher_settings="smtpd_tls_ciphers = medium
-smtpd_tls_mandatory_ciphers = medium"
-fi
 
 relay_passwd=/etc/postfix/relay/passwd
 if [[ -n "$relayhost" ]]; then
@@ -327,7 +345,13 @@ smtpd_tls_cert_file = $crt
 smtpd_tls_key_file = $key
 smtpd_tls_protocols = >=$tls_min_version
 smtpd_tls_mandatory_protocols = >=$tls_min_version
-$tls_cipher_settings
+# Postfix (3.6+) treats the "low" and "export" grades as "medium" and ignores
+# tls_low_cipherlist, so "medium" is all there is. TLS 1.0/1.1 and SHA-1 still
+# work: Postfix runs the server side at OpenSSL security level 0.
+smtpd_tls_ciphers = medium
+smtpd_tls_mandatory_ciphers = medium
+smtpd_tls_exclude_ciphers = $tls_exclude_ciphers
+smtpd_tls_mandatory_exclude_ciphers = $tls_exclude_ciphers
 smtpd_tls_loglevel = 1
 smtpd_tls_received_header = yes
 
@@ -488,5 +512,5 @@ unset relay_credentials
 # Run
 ############
 postfix check
-log "starting postfix (minimum TLS version $tls_min_version, max $max_recipients recipients per message, max $auth_rate_limit AUTH per minute)"
+log "starting postfix (minimum TLS version $tls_min_version${tls_exclude_ciphers:+, excluded ciphers: $tls_exclude_ciphers}, max $max_recipients recipients per message, max $auth_rate_limit AUTH per minute)"
 exec postfix start-fg

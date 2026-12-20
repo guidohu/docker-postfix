@@ -20,6 +20,10 @@ services:
       # smtp_senders: "scanner@example.com:printer,@example.com:alice"
       # restrict_senders: "no"        # allow any sender address (not recommended)
       # tls_min_version: TLSv1.2      # raise once no legacy device needs TLS 1.0/1.1
+      # For old devices that cannot process SHA-256 certificates (see README,
+      # "Legacy TLS"); do not mount a certificate then:
+      # selfsigned_cert_digest: sha1
+      # tls_exclude_ciphers: kDHE
       # allow_plaintext_auth: "yes"   # only if a device cannot do TLS at all
       # Deliver all mail through another SMTP server instead of the
       # recipients' MX hosts, logging in with relay_auth (one "user:password"):

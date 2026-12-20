@@ -9,7 +9,7 @@ An authenticated SMTP relay: Postfix with SMTP authentication (Cyrus SASL, sasld
 
 * Only authenticated clients can relay. Everyone else, including the local and Docker networks, is refused.
 * There is no local delivery. The container only relays: directly to the recipients' mail servers, or through another SMTP server (see [Relay host](#relay-host)).
-* Legacy devices are supported: TLS 1.0, 1.1, 1.2 and 1.3 are accepted, with a permissive cipher list.
+* Legacy devices are supported: TLS 1.0, 1.1, 1.2 and 1.3 are accepted, and for devices that cannot process SHA-256 certificates the container can present a SHA-1 one (see [Legacy TLS](#legacy-tls)).
 
 ## Ports
 
@@ -76,7 +76,9 @@ docker run -d --name postfix --restart unless-stopped \
 | `restrict_senders` | no | `yes` (default) restricts each login to its own sender addresses. `no` allows any sender address |
 | `max_recipients` | no | Maximum recipients per message, default `2`. Additional recipients are refused with `452 4.5.3 Error: too many recipients` |
 | `auth_rate_limit` | no | Maximum AUTH commands (login attempts, successful or not) per client IP per minute, default `5`. Each port (25, 465, 587) is counted separately. Raise it if many clients share one IP (NAT) or a client sends more than a few messages a minute; lower it, e.g. to `3`, to slow down password guessing further |
-| `tls_min_version` | no | `TLSv1` (default), `TLSv1.1`, `TLSv1.2` or `TLSv1.3`. At `TLSv1.2` or above, the legacy cipher settings are switched off too |
+| `tls_min_version` | no | `TLSv1` (default), `TLSv1.1`, `TLSv1.2` or `TLSv1.3` |
+| `tls_exclude_ciphers` | no | OpenSSL ciphers or cipher types the server must not use, separated by commas or spaces, e.g. `kDHE` (no DHE key exchange). Default: none. See [Legacy TLS](#legacy-tls) |
+| `selfsigned_cert_digest` | no | `sha256` (default) or `sha1`: signature of the self-signed certificate generated when no certificate is mounted. `sha1` only for old devices that cannot process SHA-256 certificates, see [Legacy TLS](#legacy-tls) |
 | `allow_plaintext_auth` | no | `yes` allows AUTH on port 25 without TLS, for devices that cannot do TLS at all. Default `no` |
 | `relayhost` | no | Send all mail through this SMTP server, e.g. `[stalwart]:587`, instead of to the recipients' mail servers. Several, separated by commas, are tried in order. See [Relay host](#relay-host) |
 | `relay_user_file` | no | Path to a file with one `user:password` line, to log in to the relay host |
@@ -86,7 +88,7 @@ User names may contain letters, digits and `. _ + -`.
 
 ### Certificates
 
-Put a certificate (`*.crt`, including any intermediate certificates) and its key (`*.key`) in the directory mounted at `/etc/postfix/certs`. If no certificate is found, a self-signed RSA certificate for `maildomain` is generated when the container starts. Use a real certificate if your clients verify certificates. With a self-signed certificate, a client that does not verify it can be intercepted without noticing (man in the middle).
+Put a certificate (`*.crt`, including any intermediate certificates) and its key (`*.key`) in the directory mounted at `/etc/postfix/certs`. If no certificate is found, a self-signed RSA 2048 certificate for `maildomain` is generated when the container starts, signed with SHA-256 (or SHA-1 with `selfsigned_cert_digest=sha1`). Use a real certificate if your clients verify certificates. With a self-signed certificate, a client that does not verify it can be intercepted without noticing (man in the middle).
 
 ### Relay host
 
@@ -182,7 +184,28 @@ Rootless runtimes cannot publish host ports below 1024 by default. Either map hi
 
 ## Legacy TLS
 
-OpenSSL 3 rejects TLS 1.0/1.1 and SHA-1 handshakes by default. With `tls_min_version=TLSv1` (default), this image sets `@SECLEVEL=0` in the Postfix cipher list and allows `>=TLSv1`, so old printers, scanners and appliances can still connect. SSLv2/SSLv3 are not compiled into Debian's OpenSSL and cannot be enabled. TLS details for each connection are logged to stdout (`docker logs postfix`). That helps when a device fails to connect.
+With `tls_min_version=TLSv1` (default) the container accepts TLS 1.0 to 1.3. OpenSSL 3 normally refuses TLS 1.0/1.1 and SHA-1, but Postfix runs the server side of opportunistic TLS at OpenSSL security level 0, so old printers, scanners and appliances can still connect. SSLv2/SSLv3 are not compiled into Debian's OpenSSL and cannot be enabled.
+
+The cipher list is Postfix's `medium` list. Since Postfix 3.6, the `low` and `export` grades no longer exist, and Postfix excludes SEED, IDEA, 3DES, RC2, RC4, RC5, DSS and MD5. A device that only offers those cannot connect. Exclude more with `tls_exclude_ciphers`.
+
+TLS details for each connection are logged to stdout (`docker logs postfix`). That helps when a device fails to connect.
+
+### Devices that cannot process SHA-256 certificates
+
+Some old devices (with a TLS library from around 2008, e.g. OpenSSL 0.9.8) break off the handshake with `SSL alert number 40` (handshake failure) right after the server sent its certificate. Every certificate a public CA issues today, including Let's Encrypt, is signed with SHA-256, and these devices cannot process that. If such a device does not verify certificates (most do not), give it a self-signed certificate signed with SHA-1:
+
+```yaml
+    environment:
+      selfsigned_cert_digest: sha1   # self-signed RSA 2048 certificate, signed with SHA-1
+      tls_exclude_ciphers: kDHE      # no DHE key exchange: plain RSA (e.g. AES256-SHA)
+    # and do NOT mount a certificate into /etc/postfix/certs
+```
+
+This applies to every port, so use it for a container that serves only such devices. Clients that verify certificates will reject the self-signed certificate. The SHA-1 signature does not make it weaker than any other self-signed certificate: a device that does not verify certificates cannot detect an impostor server either way. The connection is still encrypted.
+
+`kDHE` makes the server choose plain RSA key exchange instead of DHE with 2048-bit parameters, which some of these devices cannot handle either. The smoke test replays the handshake of such a scanner (TLS 1.0, 18 cipher suites, no extensions) and checks that the server answers with `AES256-SHA` and a SHA-1 certificate.
+
+To see what a device sends, raise the TLS log level until the next restart: `docker compose exec postfix sh -c 'postconf -e smtpd_tls_loglevel=3 && postfix reload'`. The log then shows the handshake messages in hex.
 
 ## Testing
 
@@ -197,7 +220,8 @@ OpenSSL 3 rejects TLS 1.0/1.1 and SHA-1 handshakes by default. With `tls_min_ver
 * `auth_rate_limit` refuses AUTH commands over the limit;
 * only `master` runs as root, and it holds only `DAC_OVERRIDE`, `SETUID` and `SETGID`;
 * a restart does not duplicate configuration;
-* with `relayhost`, mail goes through an upstream relay (a second instance of this image) with STARTTLS on 587 and implicit TLS on 465, logs in there, and falls back to the next relay host in the list; invalid relay settings are refused at start-up.
+* with `relayhost`, mail goes through an upstream relay (a second instance of this image) with STARTTLS on 587 and implicit TLS on 465, logs in there, and falls back to the next relay host in the list; invalid relay settings are refused at start-up;
+* with `selfsigned_cert_digest=sha1` and `tls_exclude_ciphers=kDHE`, the captured handshake of a legacy scanner gets `AES256-SHA` and a SHA-1 certificate, and a message is relayed over TLS 1.0 with `AES256-SHA`.
 
 It needs `docker`, `swaks` and `openssl`:
 

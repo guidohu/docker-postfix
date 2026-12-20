@@ -228,6 +228,14 @@ else
   fail "unexpected master capabilities: CapEff=$capeff"
 fi
 
+# --- the generated self-signed certificate is signed with SHA-256 by default
+cert_sig() {  # signature algorithm of the certificate Postfix presents
+  docker exec "$name" sh -c 'openssl x509 -in "$(postconf -h smtpd_tls_cert_file)" -noout -text' \
+    | awk '/Signature Algorithm:/ { print $3; exit }'
+}
+v=$(cert_sig)
+if [[ "$v" == sha256WithRSAEncryption ]]; then pass "self-signed certificate: $v (default)"; else fail "self-signed certificate: '$v'"; fi
+
 # --- recipient limit is applied from max_recipients (default 2)
 limit=$(docker exec "$name" postconf -h smtpd_recipient_limit)
 if [[ "$limit" == 2 ]]; then pass "smtpd_recipient_limit=2"; else fail "smtpd_recipient_limit=$limit"; fi
@@ -299,6 +307,10 @@ expect_startup_error "relayhost: password without TLS is refused" 'unencrypted' 
   -e relayhost='[upstream]:587' -e relay_tls=none "${relay_args[@]}"
 expect_startup_error "relay_tls without relayhost is refused" 'need relayhost' -e relay_tls=encrypt
 expect_startup_error "smtp_realms: invalid domain is refused" 'smtp_realms' -e smtp_realms='example.org,not a domain'
+expect_startup_error "selfsigned_cert_digest: invalid value is refused" 'selfsigned_cert_digest' \
+  -e selfsigned_cert_digest=md5
+expect_startup_error "tls_exclude_ciphers: invalid value is refused" 'tls_exclude_ciphers' \
+  -e tls_exclude_ciphers='kDHE;rm'
 
 wait_log() {  # container, regex: wait up to 45s for a matching log line
   for _ in $(seq 1 45); do
@@ -376,6 +388,53 @@ check_log "relay via 465: delivered to the relay host" "$name" \
   'relay=upstream\[[^]]*\]:465,.*status=sent'
 check_log "relay via 465: upstream received it with login relay@upstream.test" "$upstream" \
   'postfix/smtps/smtpd.*sasl_username=relay@upstream\.test'
+
+# --- legacy device: an old scanner (OpenSSL 0.9.8 style client, TLS 1.0, no
+# extensions) that cannot process SHA-256 certificates. Settings that made it
+# work: a self-signed SHA-1 certificate and no DHE key exchange.
+docker rm -f "$name" >/dev/null
+start_container -e selfsigned_cert_digest=sha1 -e tls_exclude_ciphers=kDHE
+wait_ready
+v=$(cert_sig)
+if [[ "$v" == sha1WithRSAEncryption ]]; then pass "selfsigned_cert_digest=sha1: certificate is $v"; else fail "selfsigned_cert_digest=sha1: certificate is '$v'"; fi
+v=$(docker exec "$name" postconf -h smtpd_tls_exclude_ciphers smtpd_tls_mandatory_exclude_ciphers | tr '\n' ' ')
+if [[ "$v" == "kDHE kDHE " ]]; then pass "tls_exclude_ciphers=kDHE applied"; else fail "excluded ciphers: '$v'"; fi
+
+# The scanner's ClientHello, byte for byte as captured: TLS 1.0, 18 cipher
+# suites (DHE-RSA-AES256-SHA first, then DHE-DSS-AES256-SHA, AES256-SHA, ...),
+# no extensions. The server must answer with AES256-SHA (0x0035), a SHA-1
+# certificate and ServerHelloDone.
+scanner_hello='\x16\x03\x00\x00\x4f\x01\x00\x00\x4b\x03\x01\x6b\x27\xf5\x33\x38\x1e\xa3\x35\xec\x06\x78\x86\xca\x3a\xcf\x62\xff\x74\xa9\xfc\x02\xc7\xb8\x72\xbe\xd2\xfc\xbd\x78\x76\x63\x47\x00\x00\x24\x00\x39\x00\x38\x00\x35\x00\x16\x00\x13\x00\x0a\x00\x33\x00\x32\x00\x2f\x00\x05\x00\x04\x00\x15\x00\x12\x00\x09\x00\x14\x00\x11\x00\x08\x00\x03\x01\x00'
+# shellcheck disable=SC2016  # $1/$2 expand in the inner shell
+resp=$(timeout 15 bash -c 'exec 3<>"/dev/tcp/127.0.0.1/$1"; printf "%b" "$2" >&3; timeout 3 cat <&3 || true' \
+         _ 2465 "$scanner_hello" | od -An -v -tx1 | tr -s ' \n' '  ' || true)
+read -r -a rb <<< "$resp"
+resp="${rb[*]}"
+if (( ${#rb[@]} < 80 )); then
+  fail "scanner ClientHello: no server response" "$resp"
+else
+  # record header (5) + handshake header (4) + version (2) + random (32) + session id (1+32)
+  if [[ "${rb[0]} ${rb[1]} ${rb[2]} ${rb[5]} ${rb[9]} ${rb[10]}" == "16 03 01 02 03 01" ]]; then
+    pass "scanner ClientHello: ServerHello with TLS 1.0"
+  else
+    fail "scanner ClientHello: unexpected ServerHello" "${resp:0:120}"
+  fi
+  cipher="${rb[76]}${rb[77]}"
+  if [[ "$cipher" == 0035 ]]; then pass "scanner ClientHello: server chose AES256-SHA (0x0035)"; else fail "scanner ClientHello: server chose cipher 0x$cipher"; fi
+  if [[ "$resp" == *"2a 86 48 86 f7 0d 01 01 05"* && "$resp" != *"2a 86 48 86 f7 0d 01 01 0b"* ]]; then
+    pass "scanner ClientHello: certificate is signed with SHA-1 only"
+  else
+    fail "scanner ClientHello: certificate is not (only) SHA-1 signed"
+  fi
+  if [[ "$resp" == *"0e 00 00 00" ]]; then pass "scanner ClientHello: ServerHelloDone, no alert"; else fail "scanner ClientHello: handshake did not reach ServerHelloDone" "${resp: -60}"; fi
+fi
+
+# A complete handshake and message with the scanner's cipher and TLS version.
+v=$(tls_version 2465 -tls1 -cipher 'AES256-SHA:@SECLEVEL=0')
+if [[ "$v" == *"TLSv1, Cipher is AES256-SHA"* ]]; then pass "465: TLS 1.0 with AES256-SHA ($v)"; else fail "465: TLS 1.0 with AES256-SHA failed: '$v'"; fi
+expect_ok "465 TLS 1.0 + AES256-SHA + CRAM-MD5 relays" --server 127.0.0.1:2465 --tls-on-connect \
+  --tls-protocol tlsv1 --tls-cipher 'AES256-SHA:@SECLEVEL=0' \
+  --auth CRAM-MD5 --auth-user "alice@$domain" --auth-password alice-secret
 
 echo
 if (( failures > 0 )); then
