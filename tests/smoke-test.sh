@@ -431,7 +431,14 @@ fi
 
 # A complete handshake and message with the scanner's cipher and TLS version.
 v=$(tls_version 2465 -tls1 -cipher 'AES256-SHA:@SECLEVEL=0')
-if [[ "$v" == *"TLSv1, Cipher is AES256-SHA"* ]]; then pass "465: TLS 1.0 with AES256-SHA ($v)"; else fail "465: TLS 1.0 with AES256-SHA failed: '$v'"; fi
+# (s_client prints the version the cipher was defined in, e.g. "SSLv3"; the
+# negotiated version is in the server log.)
+if [[ "$v" == *"Cipher is AES256-SHA"* ]] \
+   && docker logs "$name" 2>&1 | grep -q 'smtps/smtpd.*TLS connection established.*: TLSv1 with cipher AES256-SHA'; then
+  pass "465: TLS 1.0 with AES256-SHA"
+else
+  fail "465: TLS 1.0 with AES256-SHA failed: '$v'"
+fi
 expect_ok "465 TLS 1.0 + AES256-SHA + CRAM-MD5 relays" --server 127.0.0.1:2465 --tls-on-connect \
   --tls-protocol tlsv1 --tls-cipher 'AES256-SHA:@SECLEVEL=0' \
   --auth CRAM-MD5 --auth-user "alice@$domain" --auth-password alice-secret
